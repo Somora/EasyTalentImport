@@ -1,5 +1,13 @@
 # Changelog
 
+## Version 1.1.0
+
+- Independently reimplemented the addon using Blizzard's documented talent API and an addon-owned `/eti` import window; no third-party addon implementation is included.
+- Validate specialization, serialization, complete decoded talent records, ranks, choices and tree fingerprint before resetting the active loadout. Guide-site exports with a zero fingerprint require explicit opt-in.
+- Stage talents in the currently active custom loadout only, keep Apply Changes manual, and report any partial staging with Undo Changes guidance.
+- Target Retail 12.1.7 (interface 120107); regression tests use mocked API behavior. Live client behavior remains unverified.
+- Add independent Lua 5.1 regression coverage and document source provenance.
+
 ## 1.0.3 - 2026-10-23
 
 - Prevented Enter in current-loadout mode from invoking Blizzard's new-loadout import.

@@ -2,51 +2,27 @@
 
 ![EasyTalentImport logo](assets/icon.png)
 
-[CurseForge](https://www.curseforge.com/wow/addons/easytalentimport) ·
-[GitHub releases](https://github.com/Somora/EasyTalentImport/releases)
+[CurseForge](https://www.curseforge.com/wow/addons/easytalentimport) · [GitHub releases](https://github.com/Somora/EasyTalentImport/releases)
 
-EasyTalentImport is a lightweight World of Warcraft addon that lets you import
-a talent build into the currently selected loadout. Blizzard's default import
-creates a new loadout every time; this addon can update an existing loadout
-such as `M+` instead.
+Stage a talent build in the currently active World of Warcraft Retail loadout without creating a new loadout. EasyTalentImport 1.1.0 is a fresh, independent implementation using Blizzard's talent APIs and its own import window.
 
 ## Usage
 
-1. Open the talent window.
-2. Select the loadout you want to update.
-3. Choose **Import** from the loadout dropdown.
-4. Paste a talent import string.
-5. Keep **Import into current loadout** checked and click **Import**.
-6. Review the changes and click **Apply Changes**.
+1. Open your own Talent panel and choose the custom loadout you intend to update.
+2. Apply or undo any existing staged changes first.
+3. Type `/eti` in chat, paste a talent export string, then choose **Stage talents**.
+4. Review the staged talents and click Blizzard's **Apply Changes** yourself. If import stops partway through, do not apply; use **Undo Changes**.
 
-The final click remains manual because programmatically committing talent
-changes can taint Blizzard's protected talent UI.
+Builds must match your current specialization and supported serialization version. A mismatched nonzero tree fingerprint is refused. Guide-site exports with a zero fingerprint require explicit opt-in in the import window; the addon still validates their structure, but cannot independently verify the source tree. Starter Build and ambiguous or unsupported talent metadata are refused without changing the loadout.
 
-## Features
+## Compatibility and installation
 
-- Updates the selected loadout instead of creating a new one.
-- Uses Blizzard's existing import window.
-- Validates the specialization, serialization version, and talent tree hash.
-- Has no libraries, saved variables, or configuration panel.
+- WoW Retail 12.1.7 (interface 120107).
+- Install the `EasyTalentImport` folder under `World of Warcraft/_retail_/Interface/AddOns/`.
+- No automatic application, new loadouts, embedded libraries, or changes to Blizzard's own import dialog.
 
-## Installation
+## Development and attribution
 
-Copy the `EasyTalentImport` folder to:
+Run `lua tests/regression.lua` from the repository root (Lua 5.1+). These checks simulate the client; they do not prove live secure execution, taint, or frame layout. See [PROVENANCE.md](PROVENANCE.md) for primary API references and limitations.
 
-`World of Warcraft/_retail_/Interface/AddOns/`
-
-The final structure should contain:
-
-`Interface/AddOns/EasyTalentImport/EasyTalentImport.toc`
-
-## Development checks
-
-Run `lua tests/regression.lua` from the repository root (Lua 5.1 or newer).
-These checks mock the WoW API; combat lockdown and taint propagation still need
-verification in the game client. Test both import modes, Enter in the import
-field, reopening the dialog, hero talents, and the manual Apply Changes button.
-
-## Credits
-
-The import behavior was isolated and adapted from the
-`importIntoCurrentLoadout` module of TalentTreeTweaks by Numy.
+Historical versions through 1.0.3 were credited as adapted from the `importIntoCurrentLoadout` module of TalentTreeTweaks by Numy. The 1.1.0 implementation was independently authored from Blizzard API/format contracts, without reusing that module. Historical attribution is retained; the current project license remains All Rights Reserved.

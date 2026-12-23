@@ -1,291 +1,337 @@
-local ADDON_NAME = ...
-local PLAYER_SPELLS_ADDON = "Blizzard_PlayerSpells"
-
-local importCheckbox
-local importButton
-local isSetup = false
-local serializationVersion
-
-StaticPopupDialogs.EASY_TALENT_IMPORT_ERROR = {
-    text = "%s",
-    button1 = OKAY,
-    timeout = 0,
-    whileDead = true,
-    hideOnEscape = true,
-}
-
-local function ShowImportError(message)
-    StaticPopup_Show("EASY_TALENT_IMPORT_ERROR", message)
+-- Independently authored; see PROVENANCE.md for API and format references.
+local _, addon = ...
+local LIMIT = 16384
+local function requireThat(ok, message)
+    if not ok then error(message, 0) end
+end
+local function integer(x, minimum, maximum)
+    return type(x) == "number" and x == math.floor(x) and x >= minimum and x <= maximum
+end
+local function listSize(t, max)
+    requireThat(type(t) == "table", "Missing list data.")
+    local count = 0
+    for k in pairs(t) do
+        requireThat(integer(k, 1, max), "Invalid list data.")
+        count = count + 1
+    end
+    for i = 1, count do requireThat(t[i] ~= nil, "Incomplete list data.") end
+    return count
 end
 
-local function GetActiveTreeID()
-    local configID = C_ClassTalents.GetActiveConfigID()
-    local configInfo = configID and C_Traits.GetConfigInfo(configID)
-    return configInfo and configInfo.treeIDs and configInfo.treeIDs[1]
+-- Bit fields are little-endian across six-bit characters, not RFC4648 bytes.
+local alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+local digits = {}
+for i = 1, #alphabet do digits[alphabet:sub(i,i)] = i-1 end
+local function reader(text)
+    requireThat(type(text) == "string" and #text <= LIMIT, "Import text is too long or missing.")
+    text = text:match("^%s*(.-)%s*$")
+    requireThat(#text >= 26 and not text:find("[^A-Za-z0-9+/]"), "Paste a valid talent export string.")
+    local pos, size = 0, #text * 6
+    local function take(n)
+        requireThat(pos+n <= size, "The talent string is truncated.")
+        local value = 0
+        for j = 0, n-1 do
+            local digit = digits[text:sub(math.floor(pos/6)+1, math.floor(pos/6)+1)]
+            value = value + math.floor(digit / 2^(pos%6)) % 2 * 2^j
+            pos = pos + 1
+        end
+        return value
+    end
+    local function finish()
+        requireThat(size-pos < 6 and take(size-pos) == 0, "Unexpected extra data or nonzero padding.")
+    end
+    return take, finish
 end
 
-local function PurchaseEntries(configID, entries)
-    local completed = 0
+local function context(expected, initial)
+    requireThat(not InCombatLockdown(), "Cannot import in combat.")
+    local frame = PlayerSpellsFrame and PlayerSpellsFrame.TalentsFrame
+    requireThat(frame and frame:IsVisible(), "Open your own Talent panel first.")
+    requireThat(frame:IsInspecting() == false, "Cannot import while inspecting.")
+    requireThat(C_ClassTalents.CanEditTalents() == true, "Talents cannot be edited right now.")
+    requireThat(C_ClassTalents.GetStarterBuildActive() == false, "Select a custom loadout instead of Starter Build.")
+    local config = C_ClassTalents.GetActiveConfigID()
+    local spec = PlayerUtil.GetCurrentSpecID()
+    requireThat(integer(config, 1, 2147483647) and integer(spec, 1, 65535), "Active talent data is missing.")
+    requireThat(frame:GetConfigID() == config, "The Talent panel is not showing your active loadout.")
+    local tree = C_ClassTalents.GetTraitTreeForSpec(spec)
+    local info = C_Traits.GetConfigInfo(config)
+    requireThat(integer(tree, 1, 2147483647) and info and info.ID == config
+        and info.type == Enum.TraitConfigType.Combat and listSize(info.treeIDs, 16) == 1
+        and info.treeIDs[1] == tree, "Active talent tree is unavailable or unsupported.")
+    if initial then
+        requireThat(C_Traits.ConfigHasStagedChanges(config) == false,
+            "Apply or undo your existing staged changes first.")
+    end
+    if expected then
+        requireThat(config == expected.config and spec == expected.spec and tree == expected.tree,
+            "The active talent loadout changed.")
+    end
+    return {config=config, spec=spec, tree=tree}
+end
 
-    for index, entry in pairs(entries) do
-        local success = false
+local function nodeInfo(config, id)
+    local n = C_Traits.GetNodeInfo(config, id)
+    requireThat(n and n.ID == id and integer(n.ranksPurchased, 0, 1000)
+        and integer(n.activeRank, n.ranksPurchased, 1000)
+        and integer(n.maxRanks, 0, 1000), "Incomplete talent metadata at node "..id..".")
+    return n
+end
 
-        if entry.selectionEntryID then
-            success = C_Traits.SetSelection(configID, entry.nodeID, entry.selectionEntryID)
-        elseif entry.ranksPurchased then
-            while entry.ranksPurchased > 0 do
-                success = C_Traits.PurchaseRank(configID, entry.nodeID)
-                if not success then
-                    break
-                end
-                entry.ranksPurchased = entry.ranksPurchased - 1
-                completed = completed + 1
+local function validGrant(config, node, entry)
+    if node.activeRank - node.ranksPurchased == 1 then return true end
+    local function inspectConditions(ids)
+        local found = false
+        for i=1,listSize(ids, 512) do
+            local id = ids[i]
+            requireThat(integer(id, 1, 2147483647), "Invalid talent condition ID.")
+            local c = C_Traits.GetConditionInfo(config, id)
+            requireThat(c and c.condID == id, "Missing talent grant condition.")
+            if c.type == Enum.TraitConditionType.Granted and c.ranksGranted == 1 then
+                -- A different hero subtree may only activate this condition after selection.
+                if c.isMet == true or node.subTreeID then found = true end
             end
-            success = entry.ranksPurchased == 0
         end
-
-        if success then
-            entries[index] = nil
-            completed = completed + 1
-        end
+        return found
     end
-
-    return completed
+    local a = inspectConditions(node.conditionIDs)
+    local b = inspectConditions(entry.conditionIDs)
+    return a or b
 end
 
-local function ApplyEntriesToCurrentLoadout(entries)
-    local configID = C_ClassTalents.GetActiveConfigID()
-    local treeID = GetActiveTreeID()
-    if not configID or not treeID then
-        return false
+local function parse(text, ctx, allowUnverified)
+    local read, finish = reader(text)
+    requireThat(read(8) == C_Traits.GetLoadoutSerializationVersion(), "Unsupported talent string version.")
+    requireThat(read(16) == ctx.spec, "The talent string is for another specialization.")
+    local hash = C_Traits.GetTreeHash(ctx.tree)
+    requireThat(listSize(hash,16) == 16, "Talent tree fingerprint is missing.")
+    local nonzero, match = false, true
+    for i=1,16 do
+        local byte = read(8)
+        requireThat(integer(hash[i],0,255), "Invalid tree fingerprint metadata.")
+        if byte ~= 0 then nonzero = true end
+        if byte ~= hash[i] then match = false end
     end
-
-    local canEdit, errorMessage = C_Traits.CanEditConfig(configID)
-    if not canEdit then
-        ShowImportError(errorMessage or LOADOUT_ERROR_IMPORT_FAILED)
-        return false
+    requireThat(nonzero or allowUnverified == true, "This string has no tree fingerprint. Enable unverified imports to continue.")
+    requireThat(not nonzero or match, "The talent tree changed. Re-export this build.")
+    local nodes = C_Traits.GetTreeNodes(ctx.tree)
+    local count = listSize(nodes, 4096)
+    requireThat(count > 0, "No talent nodes are available.")
+    local plan, total, heroTarget, lastID = {}, 0, nil, 0
+    local types = Enum.TraitNodeType
+    for i=1,count do
+        local id = nodes[i]
+        requireThat(integer(id,lastID+1,2147483647), "Invalid talent tree node order.")
+        lastID = id
+        local n = nodeInfo(ctx.config,id)
+        local goal = {id=id, ranks=0, grant=false, subtree=n.subTreeID, priorGranted=n.activeRank-n.ranksPurchased}
+        plan[i] = goal
+        if read(1) == 1 then
+            local isChoice = n.type == types.Selection or n.type == types.SubTreeSelection
+            requireThat(isChoice or n.type == types.Single or n.type == types.Tiered, "Unsupported selected talent type.")
+            requireThat(n.maxRanks > 0, "A selected talent has no ranks.")
+            local purchased = read(1) == 1
+            local chosen = 1
+            if purchased then
+                local partial = read(1) == 1
+                goal.ranks = partial and read(6) or n.maxRanks
+                requireThat(integer(goal.ranks,1,n.maxRanks) and (not partial or goal.ranks < n.maxRanks), "Invalid talent rank.")
+                local choiceFlag = read(1) == 1
+                requireThat(choiceFlag == isChoice, "Talent choice encoding does not match the tree.")
+                if choiceFlag then chosen = read(2)+1 end
+            else
+                goal.grant = true
+                requireThat(not isChoice, "A granted choice cannot be verified from this format.")
+            end
+            local entries = listSize(n.entryIDs,64)
+            requireThat(entries >= chosen and entries > 0, "Missing talent entry.")
+            requireThat(n.type ~= types.Single or entries == 1, "Ambiguous single talent metadata.")
+            local entry, capacity, seen = nil, 0, {}
+            for j=1,entries do
+                local entryID = n.entryIDs[j]
+                requireThat(integer(entryID,1,2147483647) and not seen[entryID], "Invalid talent entry ID.")
+                seen[entryID] = true
+                local info = C_Traits.GetEntryInfo(ctx.config,entryID)
+                requireThat(info and integer(info.maxRanks,0,1000), "Missing talent entry metadata.")
+                capacity = capacity + info.maxRanks
+                if j == chosen then entry = info end
+            end
+            if n.type == types.Tiered then
+                requireThat(capacity >= n.maxRanks, "Incomplete tiered talent rank data.")
+            else
+                requireThat(entry.maxRanks >= math.max(1,goal.ranks), "Talent entry rank exceeds metadata.")
+            end
+            if isChoice then
+                goal.entry = n.entryIDs[chosen]
+                requireThat(goal.ranks == 1, "Multi-rank choices are not supported.")
+                if n.type == types.SubTreeSelection then
+                    requireThat(integer(entry.subTreeID,1,2147483647) and not heroTarget, "Invalid hero specialization choice.")
+                    heroTarget = entry.subTreeID
+                end
+            end
+            if goal.grant then
+                requireThat(validGrant(ctx.config,n,entry), "No verifiable grant at talent node "..id..".")
+            end
+            goal.visible = n.isVisible
+            total = total + goal.ranks
+            requireThat(total <= 4096, "Excessive number of requested ranks.")
+        end
     end
-
-    if not C_Traits.ResetTree(configID, treeID) then
-        ShowImportError(LOADOUT_ERROR_IMPORT_FAILED)
-        return false
+    finish()
+    for _,g in ipairs(plan) do
+        if g.ranks == 0 and not g.grant and g.priorGranted > 0 and (not g.subtree or g.subtree == heroTarget) then
+            error("The import omits an already granted talent at node "..g.id..".",0)
+        end
+        if g.ranks > 0 or g.grant then
+            requireThat((g.subtree and g.subtree == heroTarget) or (not g.subtree and g.visible == true),
+                "A selected talent does not belong to the requested tree/subtree.")
+        end
     end
+    ctx.plan, ctx.total = plan,total
+    return ctx
+end
 
-    -- Some nodes only become purchasable after their prerequisites. Keep making
-    -- passes until no additional node can be purchased.
-    while PurchaseEntries(configID, entries) > 0 do
-    end
-
-    if next(entries) then
-        ShowImportError("Some talents could not be imported. Review the staged talents or undo the changes before applying.")
-        return false
-    end
-
-    -- Deliberately do not call CommitConfig here. The normal Apply button is
-    -- secure; letting the player click it avoids taint in Blizzard's talent UI.
+local function matches(n,g)
+    if n.ranksPurchased ~= g.ranks then return false end
+    local granted = n.activeRank - n.ranksPurchased
+    if g.grant then return granted == 1 end
+    if g.ranks == 0 then return granted == 0 end
+    -- Format records purchased ranks, not a simultaneous separate granted rank.
+    if g.entry then return n.activeEntry and n.activeEntry.entryID == g.entry end
     return true
 end
 
-local function ConvertLoadoutContent(treeID, loadoutContent)
-    local entries = {}
-    local treeNodes = C_Traits.GetTreeNodes(treeID)
-    local configID = C_ClassTalents.GetActiveConfigID()
-
-    for index, nodeID in ipairs(treeNodes) do
-        local importedNode = loadoutContent[index]
-
-        if importedNode and importedNode.isNodeSelected and not importedNode.isNodeGranted then
-            local nodeInfo = C_Traits.GetNodeInfo(configID, nodeID)
-            if nodeInfo then
-                local isChoiceNode = nodeInfo.type == Enum.TraitNodeType.Selection
-                    or nodeInfo.type == Enum.TraitNodeType.SubTreeSelection
-                local choiceIndex = importedNode.isChoiceNode and importedNode.choiceNodeSelection or nil
-
-                if isChoiceNode ~= importedNode.isChoiceNode then
-                    print(string.format(
-                        "|cffffd200%s:|r The import string contains an invalid talent at node %d; the first option will be used.",
-                        ADDON_NAME,
-                        nodeID
-                    ))
-                    choiceIndex = 1
-                end
-
-                entries[#entries + 1] = {
-                    nodeID = nodeInfo.ID,
-                    ranksPurchased = importedNode.isPartiallyRanked
-                        and importedNode.partialRanksPurchased
-                        or nodeInfo.maxRanks,
-                    selectionEntryID = isChoiceNode and nodeInfo.entryIDs[choiceIndex] or nil,
-                }
-            end
+local function stage(text, allowUnverified)
+    local mutation = false
+    local ok, result = pcall(function()
+        local ctx = parse(text,context(nil,true),allowUnverified)
+        local already = true
+        for _,g in ipairs(ctx.plan) do
+            if not matches(nodeInfo(ctx.config,g.id),g) then already=false; break end
         end
-    end
-
-    return entries
-end
-
-local function ImportIntoCurrentLoadout(importText)
-    -- The dialog can remain open while combat starts. Check again at click time.
-    if InCombatLockdown() then
-        ShowImportError("Talents cannot be imported during combat.")
-        return false
-    end
-
-    if PlayerSpellsFrame.TalentsFrame:IsInspecting() then
-        ShowImportError(LOADOUT_ERROR_IMPORT_FAILED)
-        return false
-    end
-
-    if not importText:match("^[A-Za-z0-9+/]+$") then
-        ShowImportError(LOADOUT_ERROR_BAD_STRING)
-        return false
-    end
-
-    local importExportMixin = ClassTalentImportExportMixin
-    local importStream = ExportUtil.MakeImportDataStream(importText)
-    local headerValid, version, specID, treeHash = importExportMixin:ReadLoadoutHeader(importStream)
-
-    if not headerValid then
-        ShowImportError(LOADOUT_ERROR_BAD_STRING)
-        return false
-    end
-
-    if version ~= serializationVersion then
-        ShowImportError(LOADOUT_ERROR_SERIALIZATION_VERSION_MISMATCH)
-        return false
-    end
-
-    if specID ~= PlayerUtil.GetCurrentSpecID() then
-        ShowImportError(LOADOUT_ERROR_WRONG_SPEC)
-        return false
-    end
-
-    local treeID = GetActiveTreeID()
-    if not treeID then
-        ShowImportError(LOADOUT_ERROR_BAD_STRING)
-        return false
-    end
-
-    if not importExportMixin:IsHashEmpty(treeHash)
-        and not importExportMixin:HashEquals(treeHash, C_Traits.GetTreeHash(treeID)) then
-        ShowImportError(LOADOUT_ERROR_TREE_CHANGED)
-        return false
-    end
-
-    -- Blizzard's reader treats an exhausted one-bit read as an unselected node.
-    -- Bound every read so truncated input cannot silently reset missing talents.
-    local remainingBits = importStream:GetNumberOfBits()
-        - importExportMixin.bitWidthHeaderVersion - importExportMixin.bitWidthSpecID - 128
-    local checkedStream = {
-        ExtractValue = function(_, bitWidth)
-            if bitWidth > remainingBits then
-                error("Incomplete talent import string")
+        if already then return "This build already matches your active talents." end
+        context(ctx,true)
+        mutation = true -- even a failed mutating call may have affected state
+        requireThat(C_Traits.ResetTree(ctx.config,ctx.tree) == true, "Talent reset did not succeed.")
+        -- Multiple passes let the game resolve prerequisites, hero trees and tiered nodes.
+        -- Every successful action must advance observed ranks to permit another pass.
+        for pass=1,ctx.total+1 do
+            local progress = false
+            for _,g in ipairs(ctx.plan) do
+                if g.ranks > 0 then
+                    local n = nodeInfo(ctx.config,g.id)
+                    requireThat(n.ranksPurchased <= g.ranks, "Unexpected rank after reset.")
+                    if n.ranksPurchased < g.ranks then
+                        local entryID = g.entry or (n.nextEntry and n.nextEntry.entryID) or (n.entryIDs and #n.entryIDs == 1 and n.entryIDs[1])
+                        if entryID and C_Traits.CanPurchaseRank(ctx.config,g.id,entryID) == true then
+                            context(ctx,false)
+                            local before = n.ranksPurchased
+                            local changed
+                            if g.entry then changed = C_Traits.SetSelection(ctx.config,g.id,g.entry)
+                            else changed = C_Traits.PurchaseRank(ctx.config,g.id) end
+                            local now = nodeInfo(ctx.config,g.id)
+                            requireThat(changed == true and now.ranksPurchased > before
+                                and now.ranksPurchased <= g.ranks, "Talent purchase made no expected progress at node "..g.id..".")
+                            progress = true
+                        end
+                    end
+                end
             end
-            remainingBits = remainingBits - bitWidth
-            return importStream:ExtractValue(bitWidth)
-        end,
-    }
-    local contentValid, loadoutContent = pcall(
-        importExportMixin.ReadLoadoutContent, importExportMixin, checkedStream, treeID
-    )
-    if not contentValid or not loadoutContent then
-        ShowImportError(LOADOUT_ERROR_BAD_STRING)
-        return false
+            local complete = true
+            for _,g in ipairs(ctx.plan) do
+                if not matches(nodeInfo(ctx.config,g.id),g) then complete=false; break end
+            end
+            if complete then
+                context(ctx,false)
+                requireThat(C_Traits.ConfigHasStagedChanges(ctx.config) == true, "No staged changes were detected.")
+                return "Build staged. Review your talents, then press Blizzard's Apply Changes."
+            end
+            requireThat(progress, "Some talents could not be staged (prerequisites, points or grants).")
+        end
+        error("Talent import exceeded its progress limit.",0)
+    end)
+    if ok then return true,result end
+    if mutation then
+        return false,"Import stopped; partial staged changes may remain. Do not apply. Use Blizzard's Undo Changes. "..tostring(result)
     end
-
-    local entries = ConvertLoadoutContent(treeID, loadoutContent)
-    return ApplyEntriesToCurrentLoadout(entries)
+    return false,"Nothing was changed. "..tostring(result)
 end
 
-local function UpdateDialogMode(dialog)
-    local importCurrent = importCheckbox:GetChecked()
+-- Kept private to this addon's namespace; mock tests exercise the production entry.
+addon.Stage = stage
 
-    dialog.NameControl:SetShown(not importCurrent)
-    importButton:SetShown(importCurrent)
-    dialog.AcceptButton:SetShown(not importCurrent)
-
-    if importCurrent then
-        importButton:SetEnabled(dialog.ImportControl:HasText())
-    else
-        dialog:UpdateAcceptButtonEnabledState()
-    end
-    -- Enter invokes Blizzard's OnAccept even when AcceptButton is hidden.
-    -- Keep that path disabled rather than replacing a Blizzard handler.
-    if importCurrent then
-        dialog.AcceptButton:SetEnabled(false)
-    end
-end
-
-local function SetupTalentImportDialog()
-    if isSetup or not ClassTalentLoadoutImportDialog then
+local panel
+local function showPanel()
+    if InCombatLockdown() then
+        print("EasyTalentImport: Cannot import in combat.")
         return
     end
-    isSetup = true
+    if not panel then
+        panel = CreateFrame("Frame","EasyTalentImportDialog",UIParent,"BasicFrameTemplateWithInset")
+        panel:SetSize(550,270)
+        panel:SetPoint("CENTER")
+        panel:SetFrameStrata("DIALOG")
+        panel:SetClampedToScreen(true)
+        panel.TitleText:SetText("EasyTalentImport")
+        panel:EnableMouse(true)
+        panel:SetMovable(true)
+        panel:RegisterForDrag("LeftButton")
+        panel:SetScript("OnDragStart",panel.StartMoving)
+        panel:SetScript("OnDragStop",panel.StopMovingOrSizing)
+        panel:SetScript("OnHide",function(self) self.input:ClearFocus(); self:StopMovingOrSizing() end)
+        tinsert(UISpecialFrames,panel:GetName())
 
-    serializationVersion = C_Traits.GetLoadoutSerializationVersion
-        and C_Traits.GetLoadoutSerializationVersion()
-        or 1
+        local label = panel:CreateFontString(nil,"ARTWORK","GameFontHighlight")
+        label:SetPoint("TOPLEFT",18,-34)
+        label:SetWidth(514)
+        label:SetJustifyH("LEFT")
+        label:SetText("Paste a talent export from your current specialization. This stages changes in the active loadout, without creating or applying a loadout.")
 
-    local dialog = ClassTalentLoadoutImportDialog
+        local input = CreateFrame("EditBox",nil,panel,"InputBoxTemplate")
+        input:SetPoint("TOPLEFT",24,-82)
+        input:SetSize(500,28)
+        input:SetAutoFocus(false)
+        input:SetMaxLetters(LIMIT+1)
+        input:SetScript("OnEscapePressed",function() panel:Hide() end)
+        panel.input = input
 
-    importCheckbox = CreateFrame("CheckButton", nil, dialog, "UICheckButtonTemplate")
-    importCheckbox:SetPoint("TOPLEFT", dialog.NameControl, "BOTTOMLEFT", 0, 20)
-    importCheckbox:SetSize(24, 24)
-    importCheckbox:SetChecked(true)
+        local allow = CreateFrame("CheckButton",nil,panel,"UICheckButtonTemplate")
+        allow:SetPoint("TOPLEFT",18,-115)
+        local warning = panel:CreateFontString(nil,"ARTWORK","GameFontHighlightSmall")
+        warning:SetPoint("LEFT",allow,"RIGHT",4,0)
+        warning:SetWidth(470)
+        warning:SetJustifyH("LEFT")
+        warning:SetText("Allow guide-site strings with no tree fingerprint. The tree mapping cannot be verified; review before applying.")
+        panel.allow = allow
 
-    importCheckbox.label = importCheckbox:CreateFontString(nil, "ARTWORK", "GameFontNormal")
-    importCheckbox.label:SetPoint("LEFT", importCheckbox, "RIGHT", 0, 1)
-    importCheckbox.label:SetText(string.format(
-        "Import into current loadout (click \"%s\" afterwards)",
-        TALENT_FRAME_APPLY_BUTTON_TEXT
-    ))
-    importCheckbox:SetHitRectInsets(-10, -importCheckbox.label:GetStringWidth(), -5, 0)
+        local status = panel:CreateFontString(nil,"ARTWORK","GameFontNormalSmall")
+        status:SetPoint("TOPLEFT",18,-157)
+        status:SetWidth(514)
+        status:SetJustifyH("LEFT")
+        panel.status = status
 
-    importButton = CreateFrame("Button", nil, dialog, "ClassTalentLoadoutDialogButtonTemplate")
-    importButton:SetPoint("BOTTOMRIGHT", dialog.ContentArea, "BOTTOM", -5, 0)
-    importButton:SetText(HUD_CLASS_TALENTS_IMPORT_LOADOUT_ACCEPT_BUTTON)
-    importButton.disabledTooltip = HUD_CLASS_TALENTS_IMPORT_ERROR_IMPORT_STRING_AND_NAME
-    importButton:SetScript("OnClick", function()
-        if ImportIntoCurrentLoadout(dialog.ImportControl:GetText()) then
-            dialog:OnCancel()
-        end
-    end)
-
-    importCheckbox:SetScript("OnClick", function()
-        UpdateDialogMode(dialog)
-    end)
-    importCheckbox:SetScript("OnEnter", function(self)
-        GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
-        GameTooltip:SetText("Easy Talent Import")
-        GameTooltip:AddLine(
-            "Replaces the talents in the selected loadout. Click Apply Changes afterwards.",
-            1,
-            1,
-            1,
-            true
-        )
-        GameTooltip:Show()
-    end)
-    importCheckbox:SetScript("OnLeave", GameTooltip_Hide)
-
-    hooksecurefunc(dialog, "UpdateAcceptButtonEnabledState", function()
-        if importCheckbox:GetChecked() then
-            dialog.AcceptButton:SetEnabled(false)
-            importButton:SetEnabled(dialog.ImportControl:HasText())
-        end
-    end)
-
-    UpdateDialogMode(dialog)
-end
-
-local eventFrame = CreateFrame("Frame")
-eventFrame:RegisterEvent("ADDON_LOADED")
-eventFrame:SetScript("OnEvent", function(_, _, loadedAddon)
-    if loadedAddon == PLAYER_SPELLS_ADDON then
-        SetupTalentImportDialog()
+        local button = CreateFrame("Button",nil,panel,"UIPanelButtonTemplate")
+        button:SetPoint("BOTTOMRIGHT",-18,14)
+        button:SetSize(140,24)
+        button:SetText("Stage talents")
+        button:SetScript("OnClick",function()
+            input:ClearFocus()
+            local ok,message = stage(input:GetText(),allow:GetChecked() == true)
+            status:SetText(message)
+            if ok then
+                panel:Hide()
+                print("|cff80c0ffEasyTalentImport:|r "..message)
+            end
+        end)
+        panel:RegisterEvent("PLAYER_REGEN_DISABLED")
+        panel:SetScript("OnEvent",function(self) self:Hide() end)
     end
-end)
-
-if C_AddOns.IsAddOnLoaded(PLAYER_SPELLS_ADDON) then
-    SetupTalentImportDialog()
+    panel.allow:SetChecked(false)
+    panel.status:SetText("Open your own Talent panel before staging. You must manually apply changes.")
+    panel:Show()
+    panel.input:SetFocus()
+    panel.input:HighlightText()
 end
+
+SLASH_EASYTALENTIMPORT1 = "/eti"
+SlashCmdList.EASYTALENTIMPORT = showPanel
