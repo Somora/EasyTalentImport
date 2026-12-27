@@ -1,5 +1,12 @@
 # Changelog
 
+## Version 1.2.0
+
+- Add read-only preview of added/removed ranks, changed choices and expected grants. Require a matching live preview immediately before staging.
+- Add Copy current build to obtain the active loadout export from the Blizzard UI and select it for Ctrl+C without applying or transmitting anything.
+- Keep manual Stage and Blizzard Apply Changes distinct, strict tree fingerprint checks, and existing partial-staging safeguards.
+- Extend Lua 5.1 regression fixtures for preview, stale data and backup; live client remains unverified.
+
 ## Version 1.1.0
 
 - Independently reimplemented the addon using Blizzard's documented talent API and an addon-owned `/eti` import window; no third-party addon implementation is included.

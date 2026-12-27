@@ -192,7 +192,8 @@ local methods={}
 local noop=function() end
 for _,k in ipairs({"SetSize","SetPoint","SetFrameStrata","SetClampedToScreen","EnableMouse",
     "SetMovable","RegisterForDrag","StartMoving","StopMovingOrSizing","ClearFocus","SetWidth",
-    "SetJustifyH","SetAutoFocus","SetMaxLetters","SetFocus","HighlightText","RegisterEvent"}) do
+    "SetJustifyH","SetAutoFocus","SetMaxLetters","SetFocus","HighlightText","RegisterEvent",
+    "SetMultiLine","SetFontObject","SetHeight","SetScrollChild","SetVerticalScroll"}) do
     methods[k]=noop
 end
 function methods:SetScript(event,fn) self.scripts[event]=fn end
@@ -225,12 +226,21 @@ SlashCmdList.EASYTALENTIMPORT()
 local ui=objects[1]
 assert(ui.shown and ui.allow:GetChecked()==false and UISpecialFrames[1]==ui:GetName())
 ui.input:SetText(encode(baseline,{zero=true}))
-local button
-for _,obj in ipairs(objects) do if obj.kind=="Button" then button=obj end end
-assert(button)
+local button = ui.stageButton
+assert(button and ui.previewButton and ui.backupButton)
 button.scripts.OnClick()
 assert(calls.reset==0 and ui.shown and ui.status.text:find("no tree fingerprint",1,true))
 ui.allow:SetChecked(true)
+button.scripts.OnClick()
+assert(calls.reset==0 and ui.shown and ui.status.text:find("Preview",1,true))
+ui.previewButton.scripts.OnClick()
+assert(calls.reset==0 and ui.output.text:find("ADD",1,true))
+-- Changing live state after preview requires a fresh preview.
+state[10].ranksPurchased=1;state[10].activeRank=1
+button.scripts.OnClick()
+assert(calls.reset==0 and ui.shown and ui.status.text:find("Preview",1,true))
+ui.previewButton.scripts.OnClick()
+assert(calls.reset==0)
 button.scripts.OnClick()
 assert(calls.reset==1 and not ui.shown)
 SlashCmdList.EASYTALENTIMPORT()
@@ -265,3 +275,37 @@ run("grant fails to materialize",function(f,s)
     s[60].conditionIDs={90}
 end,encode(heroGrant),false,true,"partial staged changes")
 print("Final total: "..passed.." staging cases plus UI callback test.")
+
+
+-- Preview gives both sides of choice changes and rank changes; no mutating API
+-- is called. Unknown spell names are represented by stable node/entry IDs.
+resetFixture()
+state[10].ranksPurchased=2; state[10].activeRank=2
+state[30].ranksPurchased=1; state[30].activeRank=1; state[30].activeEntry={entryID=301}
+local ok,message,key=addon.Preview(good,false)
+assert(ok and message:find("REMOVE  Node 30 / entry 301",1,true)
+    and message:find("ADD       Node 30 / entry 302",1,true)
+    and message:find("REMOVE  Node 10 / entry 101 -1",1,true))
+assert(type(key)=="string" and calls.reset==0 and calls.rank==0 and calls.choice==0)
+assert(not addon.Preview(encode(baseline,{badHash=true}),true))
+assert(not addon.Preview(encode(baseline,{zero=true}),false))
+assert(calls.reset==0)
+flags.inspect=true; assert(not addon.Preview(good,false)); flags.inspect=false
+flags.staged=true; assert(not addon.Preview(good,false)); flags.staged=false
+
+-- The copy button selects exactly Blizzard's existing export, never stages.
+PlayerSpellsFrame.TalentsFrame.GetLoadoutExportString=function() return good end
+local copiedOk,copied=addon.Backup()
+assert(copiedOk and copied==good and calls.reset==0)
+SlashCmdList.EASYTALENTIMPORT()
+ui.input:SetText(good)
+ui.previewButton.scripts.OnClick()
+ui.backupButton.scripts.OnClick()
+assert(ui.output.text==good and ui.reviewed==nil and calls.reset==0)
+ui.stageButton.scripts.OnClick()
+assert(calls.reset==0)
+PlayerSpellsFrame.TalentsFrame.GetLoadoutExportString=function() return encode(baseline,{badHash=true}) end
+assert(not addon.Backup())
+flags.staged=true; assert(not addon.Backup())
+flags.staged=false; flags.combat=true; assert(not addon.Backup())
+print("Preview/backup regressions passed, including stale review and explicit stage requirement.")

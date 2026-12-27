@@ -2,7 +2,7 @@
 ## Title: Easy Talent Import
 ## Notes: Imports talent strings into the currently selected loadout.
 ## Author: Somora
-## Version: 1.1.0
+## Version: 1.2.0
 ## Category-enUS: Combat
 ## X-Curse-Project-ID: 1637445
 

@@ -201,6 +201,91 @@ local function matches(n,g)
     return true
 end
 
+-- Read-only view. Any unknown spell names have a stable node/entry fallback.
+local function safeName(config, node, entryID)
+    if not entryID or not C_Traits.GetDefinitionInfo or not C_Spell or not C_Spell.GetSpellName then
+        return "Node "..node.ID..(entryID and (" / entry "..entryID) or "")
+    end
+    local ok, name = pcall(function()
+        local entry = C_Traits.GetEntryInfo(config, entryID)
+        local def = entry and entry.definitionID and C_Traits.GetDefinitionInfo(entry.definitionID)
+        return def and def.spellID and C_Spell.GetSpellName(def.spellID)
+    end)
+    if ok and (not issecretvalue or not issecretvalue(name)) and type(name) == "string" and name ~= "" then
+        return name.." (node "..node.ID..")"
+    end
+    return "Node "..node.ID.." / entry "..entryID
+end
+
+local function describeNode(config,n,entry)
+    return safeName(config,n,entry or (n.entryIDs and #n.entryIDs == 1 and n.entryIDs[1]))
+end
+
+local function preview(text,allowUnverified)
+    local ok,result,key = pcall(function()
+        local ctx = parse(text,context(nil,true),allowUnverified)
+        local lines, signature = {}, {ctx.config,ctx.spec,ctx.tree}
+        for _,g in ipairs(ctx.plan) do
+            local n = nodeInfo(ctx.config,g.id)
+            local beforeRank = n.ranksPurchased
+            local beforeGrant = n.activeRank - beforeRank
+            local beforeEntry = n.activeEntry and n.activeEntry.entryID
+            requireThat(not beforeEntry or integer(beforeEntry,1,2147483647),"Unreadable active choice.")
+            signature[#signature+1] = table.concat({g.id,beforeRank,beforeGrant,beforeEntry or 0,g.ranks,g.grant and 1 or 0,g.entry or 0},":")
+            if not matches(n,g) then
+                local oldName = describeNode(ctx.config,n,beforeEntry)
+                local newName = describeNode(ctx.config,n,g.entry)
+                if g.entry and beforeEntry ~= g.entry and beforeRank > 0 then
+                    lines[#lines+1] = "REMOVE  "..oldName.." x"..beforeRank
+                    lines[#lines+1] = "ADD       "..newName.." x"..g.ranks
+                elseif g.ranks > beforeRank then
+                    lines[#lines+1] = "ADD       "..newName.." +"..(g.ranks-beforeRank).." rank(s)"
+                elseif g.ranks < beforeRank then
+                    lines[#lines+1] = "REMOVE  "..oldName.." -"..(beforeRank-g.ranks).." rank(s)"
+                end
+                -- Grants depend on active hero subtree and the live client.
+                if (beforeGrant == 1) ~= g.grant and (g.ranks == 0 or beforeRank == 0) then
+                    lines[#lines+1] = (g.grant and "EXPECTED GRANT  " or "GRANT REMOVED  ")..(g.grant and newName or oldName)
+                end
+            end
+        end
+        context(ctx,true)
+        local header = #lines==0 and "No talent changes detected." or (#lines.." requested changes (ranks/choices/grants):")
+        return header.."\n"..table.concat(lines,"\n"), table.concat(signature,";")
+    end)
+    if ok then return true,result,key end
+    return false,"Preview unavailable. Nothing was changed. "..tostring(result)
+end
+
+local function backup()
+    local ok,result = pcall(function()
+        local ctx = context(nil,true)
+        local frame = PlayerSpellsFrame.TalentsFrame
+        requireThat(type(frame.GetLoadoutExportString) == "function","Blizzard's export function is unavailable.")
+        local text = frame:GetLoadoutExportString()
+        requireThat(type(text) == "string" and #text >= 26 and #text <= LIMIT and not text:find("[^A-Za-z0-9+/]"),"No readable Blizzard export was returned.")
+        -- Verify the export describes the intended current specialization and contains
+        -- a nonzero matching fingerprint; never synthesize an export.
+        local read = reader(text)
+        requireThat(read(8)==C_Traits.GetLoadoutSerializationVersion() and read(16)==ctx.spec,"Unexpected export header.")
+        local hash = C_Traits.GetTreeHash(ctx.tree)
+        requireThat(listSize(hash,16)==16,"Tree fingerprint missing.")
+        local nonzero=false
+        for i=1,16 do
+            local b=read(8); requireThat(b==hash[i],"Export tree changed.")
+            nonzero=nonzero or b~=0
+        end
+        requireThat(nonzero,"Export tree fingerprint missing.")
+        context(ctx,true)
+        return text
+    end)
+    if ok then return true,result end
+    return false,"Backup unavailable. "..tostring(result)
+end
+
+addon.Preview = preview
+addon.Backup = backup
+
 local function stage(text, allowUnverified)
     local mutation = false
     local ok, result = pcall(function()
@@ -268,7 +353,7 @@ local function showPanel()
     end
     if not panel then
         panel = CreateFrame("Frame","EasyTalentImportDialog",UIParent,"BasicFrameTemplateWithInset")
-        panel:SetSize(550,270)
+        panel:SetSize(550,520)
         panel:SetPoint("CENTER")
         panel:SetFrameStrata("DIALOG")
         panel:SetClampedToScreen(true)
@@ -278,14 +363,14 @@ local function showPanel()
         panel:RegisterForDrag("LeftButton")
         panel:SetScript("OnDragStart",panel.StartMoving)
         panel:SetScript("OnDragStop",panel.StopMovingOrSizing)
-        panel:SetScript("OnHide",function(self) self.input:ClearFocus(); self:StopMovingOrSizing() end)
+        panel:SetScript("OnHide",function(self) self.input:ClearFocus(); if self.output then self.output:ClearFocus() end; self:StopMovingOrSizing(); self.reviewed=nil end)
         tinsert(UISpecialFrames,panel:GetName())
 
         local label = panel:CreateFontString(nil,"ARTWORK","GameFontHighlight")
         label:SetPoint("TOPLEFT",18,-34)
         label:SetWidth(514)
         label:SetJustifyH("LEFT")
-        label:SetText("Paste a talent export from your current specialization. This stages changes in the active loadout, without creating or applying a loadout.")
+        label:SetText("Paste a talent export from your current specialization. Preview changes, copy your current build, then stage in the active loadout without applying it.")
 
         local input = CreateFrame("EditBox",nil,panel,"InputBoxTemplate")
         input:SetPoint("TOPLEFT",24,-82)
@@ -310,13 +395,80 @@ local function showPanel()
         status:SetJustifyH("LEFT")
         panel.status = status
 
+        local scroll = CreateFrame("ScrollFrame",nil,panel,"UIPanelScrollFrameTemplate")
+        scroll:SetPoint("TOPLEFT",24,-220)
+        scroll:SetSize(480,244)
+        local output = CreateFrame("EditBox",nil,scroll)
+        output:SetMultiLine(true)
+        output:SetFontObject(GameFontHighlightSmall)
+        output:SetWidth(480)
+        output:SetHeight(244)
+        output:SetAutoFocus(false)
+        output:SetScript("OnEscapePressed",function(self) self:ClearFocus() end)
+        -- Output is local display/copy text, never used as import input.
+        output:SetScript("OnTextChanged",function(self,userInput)
+            if userInput then self:SetText(panel.outputValue or "") end
+        end)
+        scroll:SetScrollChild(output)
+        panel.output = output
+        local function setOutput(value)
+            panel.outputValue=value
+            output:SetText(value)
+            local _,newlines=value:gsub("\n","\n")
+            output:SetHeight(math.max(244,(newlines + math.ceil(#value/55)+1)*16))
+            scroll:SetVerticalScroll(0)
+        end
+        local previewButton = CreateFrame("Button",nil,panel,"UIPanelButtonTemplate")
+        previewButton:SetPoint("BOTTOMLEFT",18,14)
+        previewButton:SetSize(140,24)
+        previewButton:SetText("Preview changes")
+        panel.previewButton=previewButton
+        previewButton:SetScript("OnClick",function()
+            input:ClearFocus()
+            panel.reviewed=nil
+            local text, opt = input:GetText(), allow:GetChecked() == true
+            local ok,message,key=preview(text,opt)
+            setOutput(ok and message or "")
+            status:SetText(ok and "Review the requested changes below. The game still validates prerequisites." or message)
+            if ok then panel.reviewed={text=text,opt=opt,key=key} end
+        end)
+        local backupButton = CreateFrame("Button",nil,panel,"UIPanelButtonTemplate")
+        backupButton:SetPoint("LEFT",previewButton,"RIGHT",8,0)
+        backupButton:SetSize(172,24)
+        backupButton:SetText("Copy current build")
+        panel.backupButton=backupButton
+        backupButton:SetScript("OnClick",function()
+            panel.reviewed=nil
+            local ok,message=backup()
+            if ok then
+                setOutput(message); output:SetFocus(); output:HighlightText()
+                status:SetText("Current build selected. Press Ctrl+C to copy it; preview changes again before staging.")
+            else
+                setOutput(""); status:SetText(message)
+            end
+        end)
+        panel.setOutput=setOutput
         local button = CreateFrame("Button",nil,panel,"UIPanelButtonTemplate")
         button:SetPoint("BOTTOMRIGHT",-18,14)
         button:SetSize(140,24)
         button:SetText("Stage talents")
+        panel.stageButton=button
         button:SetScript("OnClick",function()
             input:ClearFocus()
-            local ok,message = stage(input:GetText(),allow:GetChecked() == true)
+            local text,opt=input:GetText(),allow:GetChecked()==true
+            local ok,message,key=preview(text,opt)
+            if not ok then
+                panel.reviewed=nil; status:SetText(message); setOutput(""); return
+            end
+            local reviewed=panel.reviewed
+            if not reviewed or reviewed.text~=text or reviewed.opt~=opt or reviewed.key~=key then
+                panel.reviewed=nil
+                status:SetText("Preview the current changes first; nothing was staged.")
+                setOutput("")
+                return
+            end
+            panel.reviewed=nil
+            ok,message = stage(text,opt)
             status:SetText(message)
             if ok then
                 panel:Hide()
@@ -326,6 +478,8 @@ local function showPanel()
         panel:RegisterEvent("PLAYER_REGEN_DISABLED")
         panel:SetScript("OnEvent",function(self) self:Hide() end)
     end
+    panel.reviewed=nil
+    panel.setOutput("")
     panel.allow:SetChecked(false)
     panel.status:SetText("Open your own Talent panel before staging. You must manually apply changes.")
     panel:Show()
